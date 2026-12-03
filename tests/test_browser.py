@@ -2,14 +2,15 @@ import socket
 import sys
 import threading
 import time
+from contextlib import contextmanager
 
 from playwright.sync_api import sync_playwright
 
 
-def test_browser_create_pause_history_settings_and_mobile(tmp_path):
+@contextmanager
+def serve(tmp_path):
     import uvicorn
 
-    from downloader_tools.paths import root_path
     from downloader_tools.web import create_app
 
     listener = None
@@ -32,8 +33,20 @@ def test_browser_create_pause_history_settings_and_mobile(tmp_path):
             break
         time.sleep(0.05)
     assert server.started
-    errors = []
     try:
+        yield port
+    finally:
+        server.should_exit = True
+        worker.join(10)
+        listener.close()
+        assert not worker.is_alive()
+
+
+def test_browser_create_pause_history_settings_and_mobile(tmp_path):
+    from downloader_tools.paths import root_path
+
+    errors = []
+    with serve(tmp_path) as port:
         with sync_playwright() as playwright:
             browser = playwright.chromium.launch(
                 channel="msedge" if sys.platform == "win32" else None, headless=True
@@ -111,8 +124,80 @@ def test_browser_create_pause_history_settings_and_mobile(tmp_path):
             assert profile["timezone"] == "America/New_York"
             assert not errors
             browser.close()
-    finally:
-        server.should_exit = True
-        worker.join(10)
-        listener.close()
-        assert not worker.is_alive()
+
+
+def test_browser_queue_updates_in_place_and_keeps_preferences(tmp_path):
+    from playwright.sync_api import expect
+
+    errors = []
+    with serve(tmp_path) as port, sync_playwright() as playwright:
+        browser = playwright.chromium.launch(
+            channel="msedge" if sys.platform == "win32" else None, headless=True
+        )
+        page = browser.new_page(viewport={"width": 1280, "height": 900})
+        page.on("pageerror", lambda error: errors.append(str(error)))
+        page.goto(f"http://127.0.0.1:{port}/#token=browser-fixture")
+        page.get_by_text("接続済み", exact=True).wait_for()
+        urls = page.get_by_label("URL", exact=False)
+        urls.fill("https://example.com/a\nhttps://example.com/b\nhttps://example.com/a\n")
+        expect(page.locator("#url-status")).to_have_text("2件（重複1件は除外）")
+        with page.expect_response("**/api/v1/batches") as created:
+            urls.press("Control+Enter")
+        assert len(created.value.request.post_data_json["urls"]) == 2
+        expect(page.locator("#queue-list .source-card")).to_have_count(2)
+        expect(page.locator("#notice")).to_contain_text("2件をキューに追加しました。")
+        expect(page.locator("#notice")).to_contain_text("重複1件は除外しました。")
+        assert urls.input_value() == ""
+        page.get_by_role("button", name="通知を閉じる").click()
+        expect(page.locator("#notice")).to_be_hidden()
+
+        # 変化のない更新ではカードを作り直さず、操作中のフォーカスも失わない。
+        page.evaluate(
+            """() => {
+                document.querySelectorAll('#queue-list .source-card')
+                    .forEach(card => { card.dataset.marker = card.dataset.id; });
+                window.mutations = 0;
+                new MutationObserver(records => { window.mutations += records.length; })
+                    .observe(document.getElementById('queue-list'), {childList: true});
+            }"""
+        )
+        cards = page.locator("#queue-list .source-card")
+        first, second = cards.nth(0), cards.nth(1)
+        first_id, second_id = first.get_attribute("data-id"), second.get_attribute("data-id")
+        first.get_by_role("button", name="詳細", exact=True).focus()
+        with page.expect_response("**/api/v1/snapshot"):
+            page.evaluate("document.getElementById('refresh').click()")
+        page.wait_for_timeout(100)
+        assert page.evaluate("window.mutations") == 0
+        assert page.evaluate("document.activeElement.textContent") == "詳細"
+        assert first.get_attribute("data-marker") == first_id
+
+        # 状態が変わったカードだけを差し替え、同じカードの操作へフォーカスを戻す。
+        first.get_by_role("button", name="一時停止", exact=True).click()
+        expect(first.locator(".state")).to_have_text("一時停止")
+        assert first.get_attribute("data-marker") is None
+        assert second.get_attribute("data-marker") == second_id
+        focused = page.evaluate(
+            "[document.activeElement.textContent,"
+            " document.activeElement.closest('.source-card').dataset.id]"
+        )
+        assert focused == ["再開", first_id]
+
+        page.get_by_role("button", name="すべて一時停止").click()
+        expect(page.locator("#queue-list .state", has_text="一時停止")).to_have_count(2)
+        expect(page.get_by_role("button", name="すべて一時停止")).to_be_disabled()
+        page.get_by_role("button", name="すべて再開").click()
+        expect(page.locator("#queue-list .state", has_text="待機中")).to_have_count(2)
+        expect(page.locator("#notice")).to_contain_text("2件を再開しました。")
+
+        # 保存オプションの選択は再読み込み後も維持する。
+        page.get_by_label("画像・アルバム").check()
+        page.locator("#options-toggle").click()
+        page.get_by_label("取得対象").select_option("all")
+        page.reload()
+        page.get_by_text("接続済み", exact=True).wait_for(state="attached")
+        expect(page.get_by_label("画像・アルバム")).to_be_checked()
+        expect(page.locator("#media-policy")).to_have_value("all")
+        expect(page.locator("#video-options")).to_be_hidden()
+        assert not errors
+        browser.close()
