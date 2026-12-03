@@ -17,17 +17,18 @@
       <button data-tab="credentials"><span aria-hidden="true">⚿</span> 認証</button>
       <button data-tab="settings"><span aria-hidden="true">⚙</span> 設定</button>
     </nav>
-    <div class="utilities"><span id="connection">接続しています…</span><button id="theme" aria-label="ダークモード" aria-pressed="false"><svg aria-hidden="true" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><path class="moon" d="M20 14A8 8 0 0 1 10 4a8.5 8.5 0 1 0 10 10Z"/><g class="sun"><circle cx="12" cy="12" r="4"/><path d="M12 1v3m0 16v3M1 12h3m16 0h3M4 4l2 2m12 12 2 2M4 20l2-2M18 6l2-2"/></g></svg></button></div>
+    <div class="utilities"><span id="connection" class="connection">接続しています…</span><button id="theme" aria-label="ダークモード" aria-pressed="false"><svg aria-hidden="true" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><path class="moon" d="M20 14A8 8 0 0 1 10 4a8.5 8.5 0 1 0 10 10Z"/><g class="sun"><circle cx="12" cy="12" r="4"/><path d="M12 1v3m0 16v3M1 12h3m16 0h3M4 4l2 2m12 12 2 2M4 20l2-2M18 6l2-2"/></g></svg></button></div>
   </header>
   <main id="main" tabindex="-1">
     <header class="page-header"><h1 id="page-title">ダウンロード</h1><p id="page-description">URLを追加して、動画と画像をまとめて保存。</p></header>
-    <div id="notice" class="notice" role="status" hidden></div>
+    <div id="notice" class="notice" role="status" hidden><span id="notice-text"></span><button id="notice-close" type="button" class="text-button" aria-label="通知を閉じる">×</button></div>
     <section id="panel-download" aria-label="ダウンロード">
       <form id="download-form" class="card">
         <fieldset class="segmented"><legend class="sr-only">メディアの種類</legend><label><input type="radio" name="kind" value="video" checked> 動画・音声</label><label><input type="radio" name="kind" value="gallery"> 画像・アルバム</label></fieldset>
         <label for="urls">URL <span class="label-hint">1行に1件・最大100件</span></label>
-        <textarea id="urls" rows="3" required placeholder="https://…" spellcheck="false"></textarea>
-        <details class="download-options"><summary id="options-toggle">保存オプション</summary>
+        <textarea id="urls" rows="4" required placeholder="https://…" spellcheck="false" aria-describedby="url-status"></textarea>
+        <p id="url-status" class="url-status" aria-live="polite"></p>
+        <details class="download-options"><summary id="options-toggle">保存オプション <span id="options-summary" class="label-hint">保存形式・解像度・保存先</span></summary>
         <div class="form-grid" id="video-options"><label>保存形式<select id="container"><option value="original">元の形式（最高効率）</option><option value="mp4">MP4（H.264 / AAC・必要時変換）</option><option value="mkv">MKV</option><option value="audio">音声のみ（元の形式）</option><option value="mp3">MP3（変換あり）</option></select></label><label>解像度の上限<select id="height"><option value="720">720p</option><option value="1080" selected>1080p</option><option value="1440">1440p</option><option value="2160">2160p / 4K</option><option value="4320">4320p / 8K</option></select></label><label class="checkbox"><input id="playlist" type="checkbox">プレイリストを取得</label></div>
         <div id="gallery-options" hidden><label>取得対象<select id="media-policy"><option value="images">画像のみ</option><option value="all">画像・サイト内動画（元の形式）</option></select></label>
           <fieldset id="gallery-dates" disabled><legend>投稿日の範囲（任意）</legend><div class="form-grid">
@@ -36,9 +37,9 @@
           </div></fieldset><p class="help">Pixivの作品URL（/artworks/作品ID）と作品一覧（/users/投稿者ID/artworks）で指定できます。</p></div>
         <div class="form-grid"><label>認証Cookie<select id="credential"><option value="">使用しない</option></select></label><label>保存先<select id="output-root"><option value="default">標準 · downloads</option></select></label></div>
         </details>
-        <div class="form-footer"><button type="submit" class="primary" id="submit-download">＋ キューに追加</button></div>
+        <div class="form-footer"><button type="submit" class="primary" id="submit-download">＋ キューに追加</button><span>同じURLは1件にまとめて追加します</span></div>
       </form>
-      <section class="queue-section" aria-labelledby="queue-title"><div class="section-heading"><h2 id="queue-title">キュー</h2><button class="text-button" id="refresh">更新 ↻</button></div>
+      <section class="queue-section" aria-labelledby="queue-title"><div class="section-heading"><h2 id="queue-title">キュー</h2><div class="toolbar"><button class="text-button" id="pause-all" type="button" disabled>すべて一時停止</button><button class="text-button" id="resume-all" type="button" disabled>すべて再開</button><button class="text-button" id="refresh" type="button">更新 ↻</button></div></div>
         <dl class="summary"><div><dt>実行中</dt><dd id="running-count">—</dd></div><div><dt>待機・一時停止</dt><dd id="waiting-count">—</dd></div><div><dt>保存済み</dt><dd id="saved-count">—</dd></div></dl>
         <div id="queue-list" class="queue-list"></div></section>
     </section>
