@@ -1,0 +1,61 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  windows-verify:
+    name: verify (Windows x64)
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Prepare the pinned runtime and build the frontend
+        shell: pwsh
+        run: ./scripts/bootstrap.ps1 -BuildFrontend
+      - name: Lint, types, frontend, tests and benchmark
+        shell: pwsh
+        env:
+          PYTHONUTF8: "1"
+          PYTHONIOENCODING: utf-8
+        run: |
+          ./.venv/Scripts/python.exe scripts/verify.py
+          $code = $LASTEXITCODE
+          Get-ChildItem .cache/verification -Recurse -Filter *.log | ForEach-Object {
+            if ($code -ne 0) {
+              Write-Host "::group::$($_.Name)"
+              Get-Content -LiteralPath $_.FullName -Tail 80
+              Write-Host "::endgroup::"
+            }
+          }
+          exit $code
+
+  ci-gate:
+    name: CI Gate
+    if: always()
+    needs: [windows-verify]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Verify required jobs
+        env:
+          RESULTS: ${{ join(needs.*.result, ' ') }}
+        run: |
+          echo "Required job results: $RESULTS"
+          for result in $RESULTS; do
+            if [ "$result" != "success" ]; then
+              exit 1
+            fi
+          done
