@@ -1,5 +1,6 @@
 import asyncio
 import json
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
@@ -20,6 +21,11 @@ class Store:
     def __init__(self, path: Path):
         self.path = path
         self.pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="db-writer")
+        # 読み取りは専用スレッドごとに読み取り専用接続を保持し、毎回の接続確立を避ける。
+        self.readers = ThreadPoolExecutor(max_workers=4, thread_name_prefix="db-reader")
+        self.reader_local = threading.local()
+        self.reader_connections: list[sqlite3.Connection] = []
+        self.reader_lock = threading.Lock()
         self.pending = 0
         self.connection: sqlite3.Connection | None = None
         self.fault: str | None = None
@@ -91,15 +97,40 @@ class Store:
         future.add_done_callback(settled)
         return await asyncio.shield(future)
 
+    def reader(self) -> sqlite3.Connection:
+        conn = getattr(self.reader_local, "connection", None)
+        if conn is None:
+            conn = sqlite3.connect(
+                self.path.as_uri() + "?mode=ro", uri=True, timeout=5, check_same_thread=False
+            )
+            conn.row_factory = sqlite3.Row
+            self.reader_local.connection = conn
+            with self.reader_lock:
+                self.reader_connections.append(conn)
+        return conn
+
+    def drop_reader(self):
+        conn = getattr(self.reader_local, "connection", None)
+        self.reader_local.connection = None
+        if conn is not None:
+            with self.reader_lock:
+                if conn in self.reader_connections:
+                    self.reader_connections.remove(conn)
+            try:
+                conn.close()
+            except sqlite3.Error:
+                pass
+
     async def read(self, sql: str, args=()) -> list[dict[str, Any]]:
         def query():
-            with closing(
-                sqlite3.connect(self.path.as_uri() + "?mode=ro", uri=True, timeout=5)
-            ) as conn:
-                conn.row_factory = sqlite3.Row
-                return [dict(row) for row in conn.execute(sql, args)]
+            try:
+                return [dict(row) for row in self.reader().execute(sql, args)]
+            except sqlite3.Error:
+                # 壊れた・古い接続を使い続けないよう、次回は接続し直す。
+                self.drop_reader()
+                raise
 
-        return await asyncio.to_thread(query)
+        return await asyncio.get_running_loop().run_in_executor(self.readers, query)
 
     async def close(self):
         def shutdown():
@@ -107,6 +138,14 @@ class Store:
                 self.connection.execute("PRAGMA wal_checkpoint(PASSIVE)")
                 self.connection.close()
 
+        await asyncio.to_thread(self.readers.shutdown, True)
+        with self.reader_lock:
+            for conn in self.reader_connections:
+                try:
+                    conn.close()
+                except sqlite3.Error:
+                    pass
+            self.reader_connections.clear()
         await asyncio.get_running_loop().run_in_executor(self.pool, shutdown)
         self.pool.shutdown(wait=True)
 
