@@ -70,7 +70,25 @@ class Scheduler:
         self.closing = False
         self.last_batch: str | None = None
         self.task: asyncio.Task | None = None
-        self.error: str | None = None
+        # 一時的な例外は次の正常な周回で解除し、DB障害だけを固定表示する。
+        self.loop_error: str | None = None
+        self.cleanup_error: str | None = None
+
+    @property
+    def error(self) -> str | None:
+        if self.store.fault:
+            return "DB_ERROR"
+        return self.loop_error or self.cleanup_error
+
+    async def free_bytes(self, root_id: str, cache: dict[str, int] | None = None) -> int:
+        # ネットワークドライブ等で応答が遅れてもイベントループを止めないよう別スレッドで測る。
+        if cache is not None and root_id in cache:
+            return cache[root_id]
+        path = await self.publisher.root(root_id)
+        free = (await asyncio.to_thread(shutil.disk_usage, path)).free
+        if cache is not None:
+            cache[root_id] = free
+        return free
 
     async def start(self):
         await self.recover()
@@ -308,12 +326,12 @@ class Scheduler:
             delay = 5 if self.active else None
             try:
                 if self.store.fault:
-                    self.error = "DB_ERROR"
                     for row in self.active.values():
                         row["stop_reason"] = "DB_ERROR"
                         await self.stop_process(row)
                 else:
                     settings = await self.store.settings()
+                    disk: dict[str, int] = {}
                     now = time.time()
                     limits = {
                         r["provider"]: r["cooldown_until"]
@@ -341,7 +359,10 @@ class Scheduler:
                         candidates.remove(chosen)
                         try:
                             root = await self.lock_root(chosen["output_root_id"])
-                            if shutil.disk_usage(root).free < settings["reserve_bytes"]:
+                            if (
+                                await self.free_bytes(chosen["output_root_id"])
+                                < settings["reserve_bytes"]
+                            ):
                                 raise ValueError("DISK_SPACE_LOW")
                             await self.publisher.recover(root)
                             if chosen["attempt_id"]:
@@ -399,15 +420,14 @@ class Scheduler:
                             source["stop_reason"] = "time_budget"
                             await self.stop_process(source)
                         if (
-                            shutil.disk_usage(
-                                await self.publisher.root(source["output_root_id"])
-                            ).free
+                            await self.free_bytes(source["output_root_id"], disk)
                             < settings["reserve_bytes"]
                         ):
                             source["stop_reason"] = "DISK_SPACE_LOW"
                             await self.stop_process(source)
+                    self.loop_error = None
             except Exception as exc:
-                self.error = type(exc).__name__
+                self.loop_error = type(exc).__name__
                 await asyncio.to_thread(
                     append_log,
                     self.root / "data/logs/scheduler.log",
@@ -611,8 +631,9 @@ class Scheduler:
                 ):
                     try:
                         await self.publisher.cleanup_links(source_id)
+                        self.cleanup_error = None
                     except OSError, ValueError:
-                        self.error = "WORK_CLEANUP_PENDING"
+                        self.cleanup_error = "WORK_CLEANUP_PENDING"
             finally:
                 if stderr_task:
                     if not stderr_task.done():

@@ -31,14 +31,18 @@ class Events:
         self.broadcast(event)
 
     def broadcast(self, event):
+        if not self.clients:
+            return
+        # 単一Source通知は64KiB未満。大きな通知は再取得の合図へ置き換え、API snapshotは別送する。
+        # 直列化はクライアント数によらず1回だけ行う。
+        if event["type"] != "refresh" and len(json.dumps(event)) > 4096:
+            event = {"type": "refresh"}
         for queue in list(self.clients):
             if queue.qsize() >= 256:
+                # 追従できないクライアントは切断し、再接続時のsnapshotで復元させる。
                 self.clients.discard(queue)
                 while not queue.empty():
                     queue.get_nowait()
                 queue.put_nowait(None)
             else:
-                # 単一Source通知は64KiB未満。API snapshotは別送する。
-                if len(json.dumps(event)) > 4096:
-                    event = {"type": "refresh"}
                 queue.put_nowait(event)

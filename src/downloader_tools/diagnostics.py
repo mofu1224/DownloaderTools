@@ -1,5 +1,7 @@
 import re
 import sys
+import threading
+import time
 from datetime import datetime
 from functools import cache
 from pathlib import Path
@@ -16,6 +18,35 @@ def redact(line: str) -> str:
     return re.sub(r"[\x00-\x08\x0b-\x1f\x7f]", "", line)[:2048]
 
 
+LOG_FILE_LIMIT = 5 * 1024**2
+LOG_TOTAL_LIMIT = 100 * 1024**2
+# ログ1行ごとに全ログの容量を数え直さないよう、合計値を短時間だけ再利用する。
+# 上限が近い場合と期限切れの場合は実測し、他プロセスの書き込み分のずれを抑える。
+_TOTAL_TTL = 5.0
+_TOTAL_MARGIN = 4 * 1024**2
+_totals: dict[Path, tuple[float, int]] = {}
+_totals_lock = threading.Lock()
+
+
+def _log_total(directory: Path) -> int:
+    now = time.monotonic()
+    with _totals_lock:
+        cached = _totals.get(directory)
+    if cached and now - cached[0] < _TOTAL_TTL and cached[1] < LOG_TOTAL_LIMIT - _TOTAL_MARGIN:
+        return cached[1]
+    total = sum(p.stat().st_size for p in directory.glob("*.log"))
+    with _totals_lock:
+        _totals[directory] = (now, total)
+    return total
+
+
+def _add_log_total(directory: Path, size: int):
+    with _totals_lock:
+        cached = _totals.get(directory)
+        if cached:
+            _totals[directory] = (cached[0], cached[1] + size)
+
+
 def append_log(path: Path, component: str, message: str) -> bool:
     text = "".join(
         f"{datetime.now().astimezone().isoformat(timespec='seconds')} [{component}] {redact(line)}\n"
@@ -25,11 +56,12 @@ def append_log(path: Path, component: str, message: str) -> bool:
         path.parent.mkdir(parents=True, exist_ok=True)
         with portalocker.Lock(str(path.parent / ".quota.lock"), timeout=1):
             own = path.stat().st_size if path.exists() else 0
-            total = sum(p.stat().st_size for p in path.parent.glob("*.log"))
-            if own + len(text) > 5 * 1024**2 or total + len(text) > 100 * 1024**2:
+            total = _log_total(path.parent)
+            if own + len(text) > LOG_FILE_LIMIT or total + len(text) > LOG_TOTAL_LIMIT:
                 return False
             with path.open("ab") as log:
                 log.write(text)
+            _add_log_total(path.parent, len(text))
         return True
     except OSError, portalocker.LockException:
         return False

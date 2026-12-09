@@ -201,3 +201,43 @@ def test_browser_queue_updates_in_place_and_keeps_preferences(tmp_path):
         expect(page.locator("#video-options")).to_be_hidden()
         assert not errors
         browser.close()
+
+
+def test_browser_settings_hold_credentials_and_session_loss_is_explained(tmp_path):
+    from playwright.sync_api import expect
+
+    errors = []
+    with serve(tmp_path) as port, sync_playwright() as playwright:
+        browser = playwright.chromium.launch(
+            channel="msedge" if sys.platform == "win32" else None, headless=True
+        )
+        context = browser.new_context(viewport={"width": 1280, "height": 900})
+        page = context.new_page()
+        page.on("pageerror", lambda error: errors.append(str(error)))
+        page.goto(f"http://127.0.0.1:{port}/#token=browser-fixture")
+        page.get_by_text("接続済み", exact=True).wait_for()
+        # 起動リンクでの接続直後は再接続の案内を出さない。
+        expect(page.locator("#banner")).to_be_hidden()
+
+        # 認証Cookieの管理は設定画面にまとめる。
+        page.get_by_role("button", name="設定", exact=True).click()
+        expect(page.get_by_role("heading", name="認証Cookie")).to_be_visible()
+        cookie = tmp_path / "cookies.txt"
+        cookie.write_text(
+            "# Netscape HTTP Cookie File\n.example.com\tTRUE\t/\tTRUE\t4102444800\tsid\tvalue\n",
+            encoding="utf-8",
+        )
+        page.get_by_label("表示名").fill("テスト用")
+        page.get_by_label("認証ファイル").set_input_files(str(cookie))
+        page.get_by_role("button", name="取り込む").click()
+        expect(page.locator("#credential-list")).to_contain_text("テスト用 · v1")
+        expect(page.locator("#credential option", has_text="テスト用")).to_have_count(1)
+
+        # セッションが無効になったら、理由と復旧方法を常設表示する。
+        context.clear_cookies()
+        page.get_by_role("button", name="ダウンロード", exact=True).click()
+        page.locator("#refresh").click()
+        expect(page.locator("#banner")).to_contain_text("起動スクリプトが開くリンク")
+        expect(page.locator("#connection")).to_have_text("再接続が必要です")
+        assert not errors
+        browser.close()
